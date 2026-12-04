@@ -49,6 +49,8 @@ interface ProviderCardProps {
   presentation: CardPresentation;
   /** 用来决定额度是否自动查询（共存式应用看 isInConfig） */
   isCurrent: boolean;
+  /** 刚拖拽落位：短暂画一圈高亮 */
+  highlighted?: boolean;
   isInConfig?: boolean;
   onEdit: (provider: Provider) => void;
   onDelete: (provider: Provider) => void;
@@ -212,6 +214,7 @@ export function ProviderCard({
   onOpenTerminal,
   isTesting,
   dragHandleProps,
+  highlighted,
   remoteTargetId,
   remoteContainerId,
 }: ProviderCardProps) {
@@ -343,6 +346,7 @@ export function ProviderCard({
           ? TONE_CLASS[presentation.tone]
           : "border-border bg-surface hover:border-border-strong hover:shadow-v7-sm",
         dragHandleProps?.isDragging && "z-10 cursor-grabbing shadow-v7-md",
+        highlighted && "provider-drop-highlight",
       )}
     >
       <div className="flex min-h-[58px] items-center gap-3 py-2.5 pe-3 ps-2">

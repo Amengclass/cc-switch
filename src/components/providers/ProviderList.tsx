@@ -1,6 +1,14 @@
 import { CSS } from "@dnd-kit/utilities";
-import { DndContext, closestCenter } from "@dnd-kit/core";
 import {
+  DndContext,
+  DragOverlay,
+  closestCenter,
+  type DraggableAttributes,
+  type DragEndEvent,
+  type DragStartEvent,
+} from "@dnd-kit/core";
+import {
+  arrayMove,
   SortableContext,
   useSortable,
   verticalListSortingStrategy,
@@ -13,6 +21,7 @@ import {
   useState,
   type CSSProperties,
 } from "react";
+import { flushSync } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -118,6 +127,98 @@ export function ProviderList({
     appId,
     remoteTargetId,
     remoteContainerId,
+  );
+
+  // 拖拽：被拖的卡画在 DragOverlay 里跟随指针，列表原位留空。
+  // 以前（没有浮层）dnd-kit 会给源卡留一条 transform，松手时缓存里的新顺序和这条
+  // transform 同时生效，源卡会先被「多推一格」再弹回去——向上拖时最明显。
+  // 松手后再给落点亮一圈高亮，1.1s 淡出，告诉用户它落到哪了。
+  const [activeDragId, setActiveDragId] = useState<string | null>(null);
+  const [activeDragWidth, setActiveDragWidth] = useState<number>();
+  const [dropHighlightId, setDropHighlightId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  // 松手瞬间本地先提交新顺序：React Query 的通知是 setTimeout(0)，晚一拍才提交，
+  // 而 dnd-kit 的落位动画在「active 置空」这次提交里量源卡的位置——量到旧格子
+  // 浮层就会飞回原位。这里用 flushSync 把新顺序和 active 置空压进同一次提交。
+  const [dropOrder, setDropOrder] = useState<string[] | null>(null);
+
+  const orderedProviders = useMemo(() => {
+    if (!dropOrder) return sortedProviders;
+    const byId = new Map(sortedProviders.map((provider) => [provider.id, provider]));
+    const ordered: Provider[] = [];
+    for (const id of dropOrder) {
+      const provider = byId.get(id);
+      if (provider) {
+        ordered.push(provider);
+        byId.delete(id);
+      }
+    }
+    ordered.push(...byId.values());
+    return ordered;
+  }, [sortedProviders, dropOrder]);
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const handleDragStart = useCallback((event: DragStartEvent) => {
+    setActiveDragId(String(event.active.id));
+    setActiveDragWidth(event.active.rect.current.initial?.width);
+    if (highlightTimerRef.current) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setDropHighlightId(null);
+  }, []);
+
+  const handleDragCancel = useCallback(() => {
+    setActiveDragId(null);
+    setActiveDragWidth(undefined);
+  }, []);
+
+  const handleListDragEnd = useCallback(
+    (event: DragEndEvent) => {
+      setActiveDragId(null);
+      setActiveDragWidth(undefined);
+
+      if (event.over && event.active.id !== event.over.id) {
+        const oldIndex = sortedProviders.findIndex(
+          (provider) => provider.id === event.active.id,
+        );
+        const newIndex = sortedProviders.findIndex(
+          (provider) => provider.id === event.over!.id,
+        );
+        if (oldIndex !== -1 && newIndex !== -1) {
+          const nextIds = arrayMove(sortedProviders, oldIndex, newIndex).map(
+            (provider) => provider.id,
+          );
+          flushSync(() => setDropOrder(nextIds));
+        }
+      }
+
+      void handleDragEnd(event).finally(() => {
+        // 缓存（写库 + 回查）落定后再交还数据源的顺序；失败回滚时也会走到这里
+        setDropOrder(null);
+      });
+
+      if (event.over && event.active.id !== event.over.id) {
+        const droppedId = String(event.active.id);
+        // 落位后再点亮高亮，否则高亮跟着浮层一起飞
+        highlightTimerRef.current = window.setTimeout(() => {
+          setDropHighlightId(droppedId);
+          highlightTimerRef.current = window.setTimeout(() => {
+            setDropHighlightId(null);
+            highlightTimerRef.current = null;
+          }, 1200);
+        }, 220);
+      }
+    },
+    [handleDragEnd, sortedProviders],
   );
 
   const { data: opencodeLiveIds, isPending: isOpencodeLiveIdsPending } =
@@ -277,14 +378,14 @@ export function ProviderList({
 
   const filteredProviders = useMemo(() => {
     const keyword = searchTerm.trim().toLowerCase();
-    if (!keyword) return sortedProviders;
-    return sortedProviders.filter((provider) => {
+    if (!keyword) return orderedProviders;
+    return orderedProviders.filter((provider) => {
       const fields = [provider.name, provider.notes, provider.websiteUrl];
       return fields.some((field) =>
         field?.toString().toLowerCase().includes(keyword),
       );
     });
-  }, [searchTerm, sortedProviders]);
+  }, [searchTerm, orderedProviders]);
 
   const sections = useMemo<ProviderSection[]>(() => {
     if (switchMode) {
@@ -427,28 +528,43 @@ export function ProviderList({
     return provider.id === currentProviderId;
   };
 
+  /** 卡片的全部渲染参数：列表里和拖拽浮层里共用同一份，浮层才不会画歪。 */
+  const cardPropsFor = (
+    provider: Provider,
+    presentation: CardPresentation,
+  ) => ({
+    provider,
+    appId,
+    presentation,
+    isCurrent: isCurrentFor(provider),
+    isInConfig: isInConfig(provider),
+    onEdit,
+    onDelete,
+    onDuplicate,
+    onConfigureUsage: onConfigureUsage
+      ? (item: Provider) => onConfigureUsage(item)
+      : () => undefined,
+    onOpenWebsite,
+    onOpenTerminal,
+    onTest: handleTest,
+    isTesting: isChecking(provider.id),
+    remoteTargetId,
+    remoteContainerId,
+  });
+
   const renderCard = (provider: Provider, presentation: CardPresentation) => (
     <SortableProviderCard
       key={provider.id}
-      provider={provider}
-      appId={appId}
-      presentation={presentation}
-      isCurrent={isCurrentFor(provider)}
-      isInConfig={isInConfig(provider)}
-      onEdit={onEdit}
-      onDelete={onDelete}
-      onDuplicate={onDuplicate}
-      onConfigureUsage={
-        onConfigureUsage ? (item) => onConfigureUsage(item) : () => undefined
-      }
-      onOpenWebsite={onOpenWebsite}
-      onOpenTerminal={onOpenTerminal}
-      onTest={handleTest}
-      isTesting={isChecking(provider.id)}
-      remoteTargetId={remoteTargetId}
-      remoteContainerId={remoteContainerId}
+      {...cardPropsFor(provider, presentation)}
+      highlighted={dropHighlightId === provider.id}
     />
   );
+
+  const activeDragItem = activeDragId
+    ? sections
+        .flatMap((section) => section.items)
+        .find((item) => item.provider.id === activeDragId)
+    : undefined;
 
   // 卡片列表铺满主区域，和页头同宽
   return (
@@ -528,7 +644,9 @@ export function ProviderList({
         <DndContext
           sensors={sensors}
           collisionDetection={closestCenter}
-          onDragEnd={handleDragEnd}
+          onDragStart={handleDragStart}
+          onDragEnd={handleListDragEnd}
+          onDragCancel={handleDragCancel}
         >
           {sections.map((section) => (
             <section key={section.key} className="space-y-2">
@@ -562,6 +680,31 @@ export function ProviderList({
               )}
             </section>
           ))}
+
+          <DragOverlay
+            dropAnimation={{
+              duration: 200,
+              easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
+          >
+            {activeDragItem ? (
+              <div
+                style={activeDragWidth ? { width: activeDragWidth } : undefined}
+              >
+                <ProviderCard
+                  {...cardPropsFor(
+                    activeDragItem.provider,
+                    activeDragItem.presentation,
+                  )}
+                  dragHandleProps={{
+                    attributes: {} as DraggableAttributes,
+                    listeners: {},
+                    isDragging: true,
+                  }}
+                />
+              </div>
+            ) : null}
+          </DragOverlay>
         </DndContext>
       )}
     </div>
@@ -573,6 +716,8 @@ interface SortableProviderCardProps {
   appId: AppId;
   presentation: CardPresentation;
   isCurrent: boolean;
+  /** 刚拖拽落位：短暂高亮，告诉用户落点 */
+  highlighted?: boolean;
   isInConfig: boolean;
   onEdit: (provider: Provider) => void;
   onDelete: (provider: Provider) => void;
@@ -596,9 +741,18 @@ function SortableProviderCard(props: SortableProviderCardProps) {
     isDragging,
   } = useSortable({ id: props.provider.id });
 
+  // 松手这一帧：dnd-kit 会把拖拽时的 transform 拿掉，若同时还带着 200ms 过渡，
+  // 它会先从拖拽位置滑回去再落到新格子（向上拖时看起来就是「跳一下」）。
+  // 落位这一帧直接给最终位置、不给过渡，浮层再负责落位动画。
+  const wasDraggingRef = useRef(false);
+  const justDropped = wasDraggingRef.current && !isDragging;
+  wasDraggingRef.current = isDragging;
+
   const style: CSSProperties = {
-    transform: CSS.Transform.toString(transform),
-    transition,
+    transform: justDropped ? undefined : CSS.Transform.toString(transform),
+    transition: justDropped ? undefined : transition,
+    // 拖拽期间真正的卡画在 DragOverlay 里，列表这一格只留空位
+    opacity: isDragging ? 0 : undefined,
   };
 
   return (

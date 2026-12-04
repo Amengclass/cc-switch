@@ -82,22 +82,11 @@ export function useDragSort(
         sortIndex: index,
       }));
 
-      // 远端目标：乐观更新——拖动落点立即把缓存里的 sortIndex 重排，UI 零延迟反映
-      // 新顺序；失败回滚。远端写是 SSH 往返（0.5~2s）+ refetch 又一次往返，不乐观更新
-      // 会「拖完等一会才动」。本机是本地写、毫秒级，不需要。
-      const remoteSortKey = [
-        "remoteProviders",
-        remoteTargetId,
-        remoteContainerId || "__host__",
-        appId,
-      ] as const;
-      const prevRemoteSortData = remoteTargetId
-        ? queryClient.getQueryData(remoteSortKey)
-        : undefined;
-      if (remoteTargetId) {
-        const indexById = new Map(updates.map((u) => [u.id, u.sortIndex]));
+      const indexById = new Map(updates.map((u) => [u.id, u.sortIndex]));
+      /** 把落点顺序直接写进列表缓存，避免「松手 → 等写库/回查 → 才换位」的空窗。 */
+      const applySortIndexes = (key: readonly unknown[]) => {
         queryClient.setQueryData(
-          remoteSortKey,
+          key,
           (old: { providers?: Record<string, Provider> } | undefined) => {
             if (!old?.providers) return old;
             const nextProviders: Record<string, Provider> = {};
@@ -110,6 +99,33 @@ export function useDragSort(
             return { ...old, providers: nextProviders };
           },
         );
+      };
+
+      // 本机：虽然只是写 SQLite，但「IPC 写库 → invalidate → 再查一次」仍有几十毫秒。
+      // dnd-kit 在 onDragEnd 里会立刻清掉拖拽 transform，如果这期间缓存还是旧顺序，
+      // 卡片就会先闪回原位、等数据回来再跳到落点。先同步更新缓存，成功后 invalidate 校准。
+      const localSortKey = ["providers", appId] as const;
+      const prevLocalSortData = remoteTargetId
+        ? undefined
+        : queryClient.getQueryData(localSortKey);
+      if (!remoteTargetId) {
+        applySortIndexes(localSortKey);
+      }
+
+      // 远端目标：乐观更新——拖动落点立即把缓存里的 sortIndex 重排，UI 零延迟反映
+      // 新顺序；失败回滚。远端写是 SSH 往返（0.5~2s）+ refetch 又一次往返，不乐观更新
+      // 会「拖完等一会才动」。
+      const remoteSortKey = [
+        "remoteProviders",
+        remoteTargetId,
+        remoteContainerId || "__host__",
+        appId,
+      ] as const;
+      const prevRemoteSortData = remoteTargetId
+        ? queryClient.getQueryData(remoteSortKey)
+        : undefined;
+      if (remoteTargetId) {
+        applySortIndexes(remoteSortKey);
       }
 
       try {
@@ -160,9 +176,13 @@ export function useDragSort(
         );
       } catch (error) {
         console.error("Failed to update provider sort order", error);
-        // 远端乐观更新回滚：写失败则恢复到拖动前的顺序
-        if (remoteTargetId && prevRemoteSortData !== undefined) {
-          queryClient.setQueryData(remoteSortKey, prevRemoteSortData);
+        // 乐观更新回滚：写失败则恢复到拖动前的顺序
+        if (remoteTargetId) {
+          if (prevRemoteSortData !== undefined) {
+            queryClient.setQueryData(remoteSortKey, prevRemoteSortData);
+          }
+        } else if (prevLocalSortData !== undefined) {
+          queryClient.setQueryData(localSortKey, prevLocalSortData);
         }
         toast.error(
           t("provider.sortUpdateFailed", {
