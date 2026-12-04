@@ -708,6 +708,21 @@ function App() {
     return true;
   };
 
+  // 目标选择器 = 换数据源，切换前按「离开页面」同一套规则处理：
+  //  - MCP / Skills / 提示词有进行中的操作时不切（卸载面板会丢掉进行中的状态）；
+  //  - 整页编辑器有未保存修改 → 先确认放弃（确认后由 pendingLeave 回调执行）；
+  //  - 关掉属于旧目标的供应商面板 / 删除确认 / 批量应用，避免把 A 目标的对象改到 B。
+  const requestTargetChange = (apply: () => void) => {
+    if (managementBusyRef.current) return;
+    const proceed = () => {
+      closeProviderPanels();
+      setConfirmAction(null);
+      apply();
+    };
+    if (confirmLeave(proceed)) return;
+    proceed();
+  };
+
   const openSettings = (section: SettingsSection = "general") => {
     if (managementBusyRef.current) return;
     if (confirmLeave(() => openSettings(section))) return;
@@ -1508,6 +1523,9 @@ function App() {
   // 为什么放侧栏而不是主区：Windows 上窗口是 decorations:false（自绘标题栏），
   // 最小化/最大化/关闭靠官方页头右侧渲染；任何插在页头上方的东西都会把窗口按钮
   // 顶下去。侧栏与主区左右并排，放这里零主区占用。
+  // 目标切换 = 换数据源：内容页按目标整体重挂，避免把旧目标的编辑态带进新目标。
+  const remoteTargetKey = `${remote.remoteTargetId}|${remote.remoteContainerId}`;
+
   const remoteTargetSelector =
     remote.remoteFeatureEnabled && remote.remoteAvailableForApp ? (
       <TargetBreadcrumb
@@ -1516,6 +1534,7 @@ function App() {
         remoteContainerId={remote.remoteContainerId}
         setRemoteTargetId={remote.setRemoteTargetId}
         setRemoteContainerId={remote.setRemoteContainerId}
+        onTargetChangeRequest={requestTargetChange}
         servers={remote.servers}
         containers={remote.containers}
         containersLoading={remote.containersLoading}
@@ -1653,6 +1672,7 @@ function App() {
       case "mcp":
         return (
           <UnifiedMcpPanel
+            key={remoteTargetKey}
             onInteractionBlockedChange={setMcpManagementBusy}
             remoteTargetId={remote.remoteTargetId || undefined}
             remoteContainerId={remote.remoteContainerId || undefined}
@@ -1663,6 +1683,7 @@ function App() {
         // 「已安装 / 发现」合成一页；旧的 skillsDiscovery 视图直接打开「发现」段
         return (
           <UnifiedSkillsPanel
+            key={remoteTargetKey}
             initialView={
               currentView === "skillsDiscovery" ? "discover" : "installed"
             }
@@ -1676,6 +1697,7 @@ function App() {
         return (
           <div id="main-content" className="flex min-h-0 flex-1 flex-col">
             <PromptPanel
+              key={remoteTargetKey}
               appId={promptsApp}
               apps={PROMPT_APP_IDS.filter(
                 (app) =>
@@ -1694,7 +1716,7 @@ function App() {
         // 页头（含 ⋯ 菜单）由会话页自己画：菜单里的操作都在页面状态里
         return (
           <SessionManagerPage
-            key={sharedFeatureApp}
+            key={`${remoteTargetKey}|${sharedFeatureApp}`}
             appId={sharedFeatureApp}
             fromApp={activeApp}
             onOpenTerminalSettings={() => openSettings("general")}
